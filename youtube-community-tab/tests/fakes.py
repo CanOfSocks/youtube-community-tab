@@ -77,8 +77,26 @@ def _author(channel_id=CHANNEL_ID, name="Test Channel"):
     return runs, endpoint
 
 
+def action_buttons(likes_label="Like this post along with 5,961 other people", comments="35", liked=False):
+    """commentActionButtonsRenderer as YouTube sends it (only the parts that matter)."""
+    return {"commentActionButtonsRenderer": {
+        "likeButton": {"toggleButtonRenderer": {
+            "isToggled": liked,
+            "accessibilityData": {"accessibilityData": {"label": likes_label}},
+            "toggledAccessibilityData": {"accessibilityData": {"label": "Unlike"}},
+            "trackingParams": "tracking",
+        }},
+        "dislikeButton": {"toggleButtonRenderer": {"isToggled": False}},
+        "replyButton": {"buttonRenderer": {
+            "text": {"accessibility": {"accessibilityData": {"label": f"{comments} comments"}}, "simpleText": comments},
+            "trackingParams": "tracking",
+        }},
+        "trackingParams": "tracking",
+    }}
+
+
 def backstage_post(post_id="UgkxTESTPOST0000000000000000000001", text="hello", published="1 month ago",
-                   timestamp=None, attachment=None, channel_id=CHANNEL_ID):
+                   timestamp=None, attachment=None, channel_id=CHANNEL_ID, buttons=None):
     runs, endpoint = _author(channel_id)
     data = {
         "postId": post_id,
@@ -88,7 +106,10 @@ def backstage_post(post_id="UgkxTESTPOST0000000000000000000001", text="hello", p
         "contentText": {"runs": [{"text": text}]},
         "publishedTimeText": {"runs": [{"text": published}]},
         "voteCount": {"simpleText": "12"},
+        "voteStatus": "INDIFFERENT",
     }
+    if buttons is not None:
+        data["actionButtons"] = buttons
     if attachment is not None:
         data["backstageAttachment"] = attachment
     if timestamp is not None:

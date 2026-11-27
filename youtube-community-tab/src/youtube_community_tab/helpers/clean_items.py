@@ -19,12 +19,35 @@ def clean_content_text(content):
                 item.pop("navigationEndpoint")
             # hashtags
             elif "browseEndpoint" in item["navigationEndpoint"]:
-                item.pop("loggingDirectives")
+                item.pop("loggingDirectives", None)
                 safe_pop(item, "navigationEndpoint", "browseEndpoint", "params")
                 item["browseEndpoint"] = item["navigationEndpoint"]["browseEndpoint"]
                 item["browseEndpoint"]["url"] = item["navigationEndpoint"]["commandMetadata"]["webCommandMetadata"]["url"]
                 item.pop("navigationEndpoint")
+            # links to youtube videos: the playback config holds a googlevideo.com url with the
+            # downloader's ip address, the same block is already removed from video attachments
+            elif "watchEndpoint" in item["navigationEndpoint"]:
+                safe_pop(item, "navigationEndpoint", "watchEndpoint", "watchEndpointSupportedOnesieConfig")
     return content
+
+
+# keys holding per-request tracking tokens (request time and a request id YouTube can tie to the
+# session that downloaded the post); they carry nothing about the post itself
+TRACKING_KEYS = ("trackingParams", "clickTrackingParams")
+
+
+def strip_tracking(obj):
+    """Remove tracking tokens from a cleaned object, in place. Returns obj."""
+    if isinstance(obj, dict):
+        for key in TRACKING_KEYS:
+            obj.pop(key, None)
+        for value in obj.values():
+            strip_tracking(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            strip_tracking(value)
+    return obj
+
 
 def clean_backstage_attachment(attachment):
     if attachment:

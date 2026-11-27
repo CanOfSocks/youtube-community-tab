@@ -48,6 +48,24 @@ Links can be channel links (`/channel/UC…`, `/@handle`), post links (`/post/Ug
 
 The exit code is 0 when everything was downloaded and 1 when anything failed.
 
+## Saved fields
+
+Each post's .json holds `post_id`, `channel_id`, `author`, `content_text`, `backstage_attachment`, `vote_count`,
+`sponsor_only_badge` and `original_post` (the reposted post, or `null`), followed by:
+
+| Field | Example | Notes |
+|---|---|---|
+| `comment_count` | `{"accessibility": {"accessibilityData": {"label": "35 comments"}}, "simpleText": "35"}` | same shape as `vote_count`; `null` when YouTube shows no comment button (e.g. reposts) |
+| `like_count` | `5961` | exact number of likes (`vote_count` is rounded, e.g. "5.9K"); `null` if not shown |
+| `original_post_deleted_message` | `"This post is no longer available."` | only on reposts whose original was deleted, otherwise `null` |
+
+For reposts, `author.authorThumbnail` holds the reposting channel's picture.
+
+Nothing that depends on who downloaded the post is saved: your own like/dislike and vote status, the report menu,
+YouTube's per-request tracking tokens (`trackingParams`, `clickTrackingParams`) and the video playback URLs in post
+text (they contain the downloader's IP address) are all left out. For a post you liked yourself, `like_count`
+still shows the same total everyone else sees.
+
 ## Publish dates (`--dates`)
 
 With `--dates`, each post's .json gets a `_published` object:

@@ -1,14 +1,40 @@
+import copy
 import json
 import re
 from base64 import urlsafe_b64encode
 
-from .helpers.clean_items import clean_content_text, clean_backstage_attachment
+from .helpers.clean_items import clean_content_text, clean_backstage_attachment, strip_tracking
 from .helpers.utils import (
     safely_get_value_from_key, search_key, get_auth_headers, get_client_version, get_browse_endpoint, get_api_key, update_ytcfg
 )
 from .helpers.timestamps import timestamp_from_action_menu, publish_date_from_post_page, parse_iso_datetime
 from .requests_handler import requests_cache
 from .comment import Comment
+
+
+# "Like this post along with 5,961 other people" (requests are made in English)
+LIKE_LABEL_REGEX = re.compile(r"along with ([0-9][0-9,.\u00a0\u202f ]*) other (?:people|person)")
+
+
+def like_count_from_action_buttons(action_buttons):
+    """Exact like count from the like button's label, or None.
+
+    The label counts the people *other than* the viewer, so when the logged-in
+    viewer has liked the post one is added back. That gives every viewer the
+    same total, and the viewer's own like never shows in the archive."""
+    like_button = safely_get_value_from_key(action_buttons, "commentActionButtonsRenderer", "likeButton", "toggleButtonRenderer")
+    if not isinstance(like_button, dict):
+        return None
+    label = safely_get_value_from_key(like_button, "accessibilityData", "accessibilityData", "label")
+    if not label:
+        label = safely_get_value_from_key(like_button, "accessibility", "label")
+    match = LIKE_LABEL_REGEX.search(label) if isinstance(label, str) else None
+    if not match:
+        return None
+    count = int(re.sub(r"[^0-9]", "", match.group(1)))
+    if like_button.get("isToggled") is True:
+        count += 1
+    return count
 
 
 class PostNotAvailableError(Exception):
@@ -30,7 +56,8 @@ class Post(object):
     # Key YouTube uses for the message shown when a repost's original post was deleted
     DELETED_ORIGINAL_MESSAGE_KEY = "originalPostDeletedMessage"
 
-    def __init__(self, post_id, channel_id, author=None, content_text=None, backstage_attachment=None, vote_count=None, sponsor_only_badge=None, published_time_text=None, original_post=None):
+    def __init__(self, post_id, channel_id, author=None, content_text=None, backstage_attachment=None, vote_count=None, sponsor_only_badge=None, published_time_text=None, original_post=None,
+                 comment_count=None, like_count=None, original_post_unavailable=None):
         self.post_id = post_id
         self.channel_id = channel_id
         self.author = author
@@ -40,10 +67,13 @@ class Post(object):
         self.sponsor_only_badge = sponsor_only_badge
         self.published_time_text = published_time_text
         self.original_post = original_post
+        # Same for every viewer, so safe to archive
+        self.comment_count = comment_count  # YouTube's text object, e.g. {"simpleText": "35", "accessibility": ...}
+        self.like_count = like_count  # exact number of likes (vote_count is rounded)
+        self.original_post_unavailable = original_post_unavailable  # YouTube's message when a repost's original was deleted
 
-        # Not part of as_json(), so the JSON output is unchanged
+        # Not part of as_json()
         self.is_shared = False  # True for reposts
-        self.original_post_unavailable = None  # YouTube's message when a repost's original was deleted
         self.published_timestamp = None  # exact publish time (Unix seconds) when available
         self.published_date = None  # exact publish time as YouTube's ISO 8601 string, when available
 
@@ -63,7 +93,11 @@ class Post(object):
             "backstage_attachment": self.backstage_attachment,
             "vote_count": self.vote_count,
             "sponsor_only_badge": self.sponsor_only_badge,
-            "original_post": self.original_post and self.original_post.as_json()
+            "original_post": self.original_post and self.original_post.as_json(),
+            # added later; everything above keeps its original order and content
+            "comment_count": self.comment_count,
+            "like_count": self.like_count,
+            "original_post_deleted_message": self.original_post_unavailable
         }
 
     def get_published_string(self):
@@ -342,6 +376,9 @@ class Post(object):
             data["contentText"] = data.pop("content")
             data["authorText"] = data.pop("displayName")
             data["authorEndpoint"] = data.pop("endpoint")
+            # reposts call the author's picture "thumbnail"
+            if "authorThumbnail" not in data and "thumbnail" in data:
+                data["authorThumbnail"] = data["thumbnail"]
 
             original_post_data = data.get("originalPost")
             if original_post_data is not None:
@@ -366,26 +403,33 @@ class Post(object):
         author_url = data["authorEndpoint"]["commandMetadata"]["webCommandMetadata"]["url"]
         data["authorEndpoint"]["url"] = author_url
         for value in ["clickTrackingParams", "commandMetadata", "browseEndpoint"]:
-            data["authorEndpoint"].pop(value)
+            data["authorEndpoint"].pop(value, None)
 
+        # everything archived goes through strip_tracking: tracking tokens could tie the archive to
+        # the session that downloaded it. Nothing that depends on the viewer (own like/dislike,
+        # vote status, report menu) is archived.
         post = Post(
             data["postId"],
             channel_id=data["channelId"],
-            author={
+            author=strip_tracking({
                 "authorText": safely_get_value_from_key(data, "authorText"),
                 "authorThumbnail": safely_get_value_from_key(data, "authorThumbnail"),
                 "authorEndpoint": safely_get_value_from_key(data, "authorEndpoint")
-            },
-            content_text=clean_content_text(safely_get_value_from_key(data, "contentText")),
-            backstage_attachment=clean_backstage_attachment(safely_get_value_from_key(data, "backstageAttachment", default=None)),
-            vote_count=safely_get_value_from_key(data, "voteCount"),
-            sponsor_only_badge=safely_get_value_from_key(data, "sponsorsOnlyBadge", default=None),
+            }),
+            content_text=strip_tracking(clean_content_text(safely_get_value_from_key(data, "contentText"))),
+            backstage_attachment=strip_tracking(clean_backstage_attachment(safely_get_value_from_key(data, "backstageAttachment", default=None))),
+            vote_count=strip_tracking(safely_get_value_from_key(data, "voteCount")),
+            sponsor_only_badge=strip_tracking(safely_get_value_from_key(data, "sponsorsOnlyBadge", default=None)),
             published_time_text=safely_get_value_from_key(data, "publishedTimeText", "runs", 0, "text", default=None),
-            original_post=safely_get_value_from_key(data, "originalPost", default=None)
+            original_post=safely_get_value_from_key(data, "originalPost", default=None),
+            comment_count=strip_tracking(copy.deepcopy(safely_get_value_from_key(
+                data, "actionButtons", "commentActionButtonsRenderer", "replyButton", "buttonRenderer", "text", default=None
+            ))),
+            like_count=like_count_from_action_buttons(data.get("actionButtons")),
+            original_post_unavailable=original_post_unavailable
         )
 
         post.is_shared = is_shared
-        post.original_post_unavailable = original_post_unavailable
         post.published_timestamp = timestamp_from_action_menu(data.get("actionMenu"), post.published_time_text)
         post.raw_data = data
 

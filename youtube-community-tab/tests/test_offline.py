@@ -1,5 +1,6 @@
 """Offline tests: no network access. Run with `python -m pytest tests/test_offline.py`."""
 import http.cookiejar
+import json
 import os
 import re
 import sys
@@ -98,9 +99,65 @@ def test_repost_of_deleted_post():
     assert post.original_post_unavailable == "This post is no longer available."
     assert post.published_timestamp is not None
     j = post.as_json()
+    # the original keys first, in their original order, then the added ones
     assert list(j) == ["post_id", "channel_id", "author", "content_text", "backstage_attachment", "vote_count",
-                       "sponsor_only_badge", "original_post"]
+                       "sponsor_only_badge", "original_post", "comment_count", "like_count", "original_post_deleted_message"]
     assert j["original_post"] is None
+    assert j["original_post_deleted_message"] == "This post is no longer available."
+    # reposts call the author picture "thumbnail"; it is archived as authorThumbnail like on other posts
+    assert j["author"]["authorThumbnail"] == {"thumbnails": [{"url": "//yt3.example/a.jpg"}]}
+
+
+@pytest.mark.parametrize("label,liked,expected", [
+    ("Like this post along with 5,961 other people", False, 5961),
+    ("Like this post along with 1 other person", False, 1),
+    # the label leaves out the viewer, so a post the viewer liked gets the same total as for anyone else
+    ("Like this post along with 5,960 other people", True, 5961),
+    ("Like this post", False, None),
+])
+def test_like_count(label, liked, expected):
+    post = Post.from_data(fakes.backstage_post(buttons=fakes.action_buttons(likes_label=label, liked=liked)))
+    assert post.as_json()["like_count"] == expected
+
+
+def test_comment_count_and_no_viewer_state():
+    post = Post.from_data(fakes.backstage_post(buttons=fakes.action_buttons(comments="1.2K")))
+    j = post.as_json()
+    assert j["comment_count"] == {"accessibility": {"accessibilityData": {"label": "1.2K comments"}}, "simpleText": "1.2K"}
+    assert j["original_post_deleted_message"] is None
+    text = json.dumps(j)
+    for viewer_specific in ("isToggled", "voteStatus", "INDIFFERENT", "Unlike", "actionMenu"):
+        assert viewer_specific not in text
+    # a post without buttons (e.g. comments switched off) still has the keys
+    j = Post.from_data(fakes.backstage_post()).as_json()
+    assert j["comment_count"] is None and j["like_count"] is None
+
+
+def test_tracking_tokens_and_playback_urls_are_stripped():
+    video_link = {
+        "text": "watch",
+        "navigationEndpoint": {
+            "clickTrackingParams": "tracking",
+            "commandMetadata": {"webCommandMetadata": {"url": "/watch?v=abc"}},
+            "watchEndpoint": {
+                "videoId": "abc",
+                "watchEndpointSupportedOnesieConfig": {"html5PlaybackOnesieConfig": {"commonConfig": {
+                    "url": "https://rr1---sn-example.googlevideo.com/initplayback?ip=203.0.113.9&id=x"}}},
+            },
+        },
+        "loggingDirectives": {"trackingParams": "tracking", "visibility": {"types": "12"}},
+    }
+    raw = fakes.backstage_post(attachment=fakes.image_attachment(), buttons=fakes.action_buttons())
+    raw["backstagePostRenderer"]["contentText"]["runs"].append(video_link)
+    raw["backstagePostRenderer"]["backstageAttachment"]["backstageImageRenderer"]["command"] = {"clickTrackingParams": "tracking", "x": 1}
+    j = Post.from_data(raw).as_json()
+    text = json.dumps(j)
+    assert "tracking" not in text and "googlevideo" not in text and "203.0.113.9" not in text
+    run = j["content_text"]["runs"][1]
+    assert run["navigationEndpoint"]["watchEndpoint"] == {"videoId": "abc"}
+    assert run["navigationEndpoint"]["commandMetadata"]["webCommandMetadata"]["url"] == "/watch?v=abc"
+    assert run["loggingDirectives"] == {"visibility": {"types": "12"}}
+    assert j["backstage_attachment"]["backstageImageRenderer"]["command"] == {"x": 1}
 
 
 def test_repost_with_original():
