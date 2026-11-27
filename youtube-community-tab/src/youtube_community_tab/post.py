@@ -1,25 +1,34 @@
 import json
 import re
-from requests.utils import dict_from_cookiejar
 from base64 import urlsafe_b64encode
 
 from .helpers.clean_items import clean_content_text, clean_backstage_attachment
-from .helpers.utils import safely_get_value_from_key, search_key, get_auth_header, CLIENT_VERSION
+from .helpers.utils import (
+    safely_get_value_from_key, search_key, get_auth_headers, get_client_version, get_browse_endpoint, get_api_key, update_ytcfg
+)
+from .helpers.timestamps import timestamp_from_action_menu, publish_date_from_post_page, parse_iso_datetime
 from .requests_handler import requests_cache
 from .comment import Comment
+
+
+class PostNotAvailableError(Exception):
+    """YouTube returned an error page instead of the post."""
 
 
 class Post(object):
     FORMAT_URLS = {
         "POST": "https://www.youtube.com/post/{}",
-        # HARD_CODED: This key seems to be constant to everyone, IDK
+        # Fallback only: the key and client version are read from each loaded page's ytcfg when available
         "BROWSE_ENDPOINT": "https://www.youtube.com/youtubei/v1/browse?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
-        "CREATE_COMMENT_ENDPOINT": "https://www.youtube.com/youtubei/v1/comment/create_comment?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false"
+        "CREATE_COMMENT_ENDPOINT": "https://www.youtube.com/youtubei/v1/comment/create_comment?key={}&prettyPrint=false"
     }
 
     REGEX = {
-        "YT_INITIAL_DATA": "ytInitialData = ({(?:(?:.|\n)*)?});</script>"
+        "YT_INITIAL_DATA": r"ytInitialData = ({(?:(?:.|\n)*)?});</script>"
     }
+
+    # Key YouTube uses for the message shown when a repost's original post was deleted
+    DELETED_ORIGINAL_MESSAGE_KEY = "originalPostDeletedMessage"
 
     def __init__(self, post_id, channel_id, author=None, content_text=None, backstage_attachment=None, vote_count=None, sponsor_only_badge=None, published_time_text=None, original_post=None):
         self.post_id = post_id
@@ -31,6 +40,12 @@ class Post(object):
         self.sponsor_only_badge = sponsor_only_badge
         self.published_time_text = published_time_text
         self.original_post = original_post
+
+        # Not part of as_json(), so the JSON output is unchanged
+        self.is_shared = False  # True for reposts
+        self.original_post_unavailable = None  # YouTube's message when a repost's original was deleted
+        self.published_timestamp = None  # exact publish time (Unix seconds) when available
+        self.published_date = None  # exact publish time as YouTube's ISO 8601 string, when available
 
         self.first = True
         self.comments = []
@@ -54,37 +69,66 @@ class Post(object):
     def get_published_string(self):
         return self.published_time_text
 
+    def get_published_timestamp(self):
+        """Exact publish time in Unix seconds, or None if YouTube didn't provide it."""
+        if self.published_timestamp is None and self.published_date:
+            parsed = parse_iso_datetime(self.published_date)
+            if parsed:
+                return int(parsed.timestamp())
+        return self.published_timestamp
+
     @staticmethod
-    def from_post_id(post_id, expire_after=0):
+    def _get_post_page(post_id, expire_after=0):
+        post_url = Post.FORMAT_URLS["POST"].format(post_id)
         headers = {
             "Accept-Language": "en-US,en;q=0.9",
-            "Referer": Post.FORMAT_URLS["POST"].format(post_id)
+            "Referer": post_url
         }
+        headers.update(get_auth_headers(requests_cache.cookies))
 
-        # Add authorization header
-        current_cookies = dict_from_cookiejar(requests_cache.cookies)
-        if "SAPISID" in current_cookies:
-            headers["Authorization"] = get_auth_header(current_cookies["SAPISID"])
-
-        post_url = Post.FORMAT_URLS["POST"].format(post_id)
         r = requests_cache.get(post_url, expire_after=expire_after, headers=headers)
+        update_ytcfg(r.text)
 
         m = re.findall(Post.REGEX["YT_INITIAL_DATA"], r.text)
-        data = json.loads(m[0])
+        if not m:
+            raise ValueError(f"[Can't find yt_initial_data for post {post_id} (HTTP {r.status_code})]")
+        return json.loads(m[0])
+
+    @staticmethod
+    def from_post_id(post_id, expire_after=0):
+        data = Post._get_post_page(post_id, expire_after=expire_after)
         community_tab = data["contents"]["twoColumnBrowseResultsRenderer"]["tabs"][0]
         community_tab_items = Post.get_items_from_community_tab(community_tab)
+
+        if "backstagePostThreadRenderer" not in safely_get_value_from_key(community_tab_items, 0, default={}):
+            # YouTube shows an error page instead of the post (deleted, private, or a broken repost)
+            message = safely_get_value_from_key(community_tab_items, 0, "backgroundPromoRenderer", "title", "simpleText") \
+                or safely_get_value_from_key(community_tab_items, 0, "messageRenderer", "text", "runs", 0, "text") \
+                or "the post page has no post"
+            raise PostNotAvailableError(f"YouTube can't show post {post_id}: {message}")
 
         post_data = community_tab_items[0]["backstagePostThreadRenderer"]["post"]
 
         post = Post.from_data(post_data)
-        post.get_first_continuation_token(data)
-        post.get_click_tracking_params(data)
-        post.visitor_data = data["responseContext"]["webResponseContextExtensionData"]["ytConfigData"]["visitorData"]
+        post.published_date = publish_date_from_post_page(data)
+        try:
+            post.get_first_continuation_token(data)
+            post.get_click_tracking_params(data)
+        except (KeyError, IndexError, TypeError):
+            # comments are disabled or hidden, there is nothing to load
+            post.comments_continuation_token = False
+        post.visitor_data = safely_get_value_from_key(data, "responseContext", "webResponseContextExtensionData", "ytConfigData", "visitorData")
         post.session_index = str(
             safely_get_value_from_key(data, "responseContext", "webResponseContextExtensionData", "ytConfigData", "sessionIndex", default="")
         )
 
         return post
+
+    @staticmethod
+    def fetch_published_date(post_id, expire_after=0):
+        """Load the post page and return its ISO 8601 publish date, or None.
+        One extra request; works without login (not available for reposts)."""
+        return publish_date_from_post_page(Post._get_post_page(post_id, expire_after=expire_after))
 
     def __str__(self):
         return json.dumps(self.as_json(), indent=4)
@@ -122,11 +166,6 @@ class Post(object):
         self.click_tracking_params = data["contents"]["twoColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]["content"]["sectionListRenderer"][
             "contents"][1]["itemSectionRenderer"]["contents"][0]["continuationItemRenderer"]["continuationEndpoint"]["clickTrackingParams"]
 
-    def get_click_tracking_params(self, data):
-        self.click_tracking_params = data["contents"]["twoColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]["content"]["sectionListRenderer"]["contents"][
-            1
-        ]["itemSectionRenderer"]["contents"][0]["continuationItemRenderer"]["continuationEndpoint"]["clickTrackingParams"]
-
     def load_comments(self, expire_after=0):
         headers = {
             "Accept-Language": "en-US,en;q=0.9",
@@ -134,13 +173,12 @@ class Post(object):
         }
 
         # Add authorization header
-        current_cookies = dict_from_cookiejar(requests_cache.cookies)
-        if "SAPISID" in current_cookies:
-            headers["Authorization"] = get_auth_header(current_cookies["SAPISID"])
+        headers.update(get_auth_headers(requests_cache.cookies))
 
         if self.comments_continuation_token is None:
             try:
                 r = requests_cache.get(Post.FORMAT_URLS["POST"].format(self.post_id), expire_after=expire_after, headers=headers)
+                update_ytcfg(r.text)
 
                 m = re.findall(Post.REGEX["YT_INITIAL_DATA"], r.text)
                 data = json.loads(m[0])
@@ -159,7 +197,7 @@ class Post(object):
                     "X-Goog-AuthUser": self.session_index,
                     "X-Origin": "https://www.youtube.com",
                     "X-Youtube-Client-Name": "1",
-                    "X-Youtube-Client-Version": CLIENT_VERSION
+                    "X-Youtube-Client-Version": get_client_version()
                 }
             )
 
@@ -167,7 +205,7 @@ class Post(object):
                 "context": {
                     "client": {
                         "clientName": "WEB",
-                        "clientVersion": CLIENT_VERSION,
+                        "clientVersion": get_client_version(),
                         "originalUrl": Post.FORMAT_URLS["POST"].format(self.post_id),
                         "visitorData": self.visitor_data
                     }
@@ -176,7 +214,7 @@ class Post(object):
                 "clickTracking": {"clickTrackingParams": self.click_tracking_params}
             }
 
-            r = requests_cache.post(Post.FORMAT_URLS["BROWSE_ENDPOINT"], json=json_body, expire_after=expire_after, headers=headers)
+            r = requests_cache.post(get_browse_endpoint(), json=json_body, expire_after=expire_after, headers=headers)
 
             data = r.json()
             if self.first:
@@ -267,15 +305,13 @@ class Post(object):
             "x-origin": "https://www.youtube.com"
         }
 
-        current_cookies = dict_from_cookiejar(requests_cache.cookies)
-        if "SAPISID" in current_cookies:
-            headers["Authorization"] = get_auth_header(current_cookies["SAPISID"])
+        headers.update(get_auth_headers(requests_cache.cookies))
 
         json_body = {
             "context": {
                 "client": {
                     "clientName": "WEB",
-                    "clientVersion": CLIENT_VERSION,
+                    "clientVersion": get_client_version(),
                 },
             },
             "createCommentParams": self.get_create_comment_params(),
@@ -283,7 +319,7 @@ class Post(object):
         }
 
         r = requests_cache.post(
-            Post.FORMAT_URLS["CREATE_COMMENT_ENDPOINT"],
+            Post.FORMAT_URLS["CREATE_COMMENT_ENDPOINT"].format(get_api_key()),
             json=json_body,
             headers=headers
         )
@@ -298,14 +334,21 @@ class Post(object):
 
     @staticmethod
     def from_data(post_data):
+        is_shared = False
+        original_post_unavailable = None
         if "sharedPostRenderer" in post_data:
+            is_shared = True
             data = post_data["sharedPostRenderer"]
             data["contentText"] = data.pop("content")
             data["authorText"] = data.pop("displayName")
             data["authorEndpoint"] = data.pop("endpoint")
 
-            original_post_data = post_data["sharedPostRenderer"]["originalPost"]
-            data["originalPost"] = Post.from_data(original_post_data)
+            original_post_data = data.get("originalPost")
+            if original_post_data is not None:
+                data["originalPost"] = Post.from_data(original_post_data)
+            else:
+                # the original post was deleted, YouTube only sends a message instead
+                original_post_unavailable = data.get(Post.DELETED_ORIGINAL_MESSAGE_KEY) or "original post is not available"
 
         elif "backstagePostRenderer" in post_data:
             data = post_data["backstagePostRenderer"]
@@ -341,6 +384,9 @@ class Post(object):
             original_post=safely_get_value_from_key(data, "originalPost", default=None)
         )
 
+        post.is_shared = is_shared
+        post.original_post_unavailable = original_post_unavailable
+        post.published_timestamp = timestamp_from_action_menu(data.get("actionMenu"), post.published_time_text)
         post.raw_data = data
 
         return post

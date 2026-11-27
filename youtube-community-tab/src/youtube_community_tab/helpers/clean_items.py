@@ -46,16 +46,21 @@ def clean_backstage_attachment(attachment):
                 attachment, "videoRenderer", "navigationEndpoint", "commandMetadata", "webCommandMetadata", "url"
             )
 
+            # runs that don't link to a channel (e.g. "A and B" on collaboration videos, which opens a
+            # "Collaborators" dialog) are left as YouTube sent them
             for long_by_line in safe(attachment, "videoRenderer", "longBylineText", "runs", default=[]):
-                long_by_line["browseEndpoint"] = long_by_line["navigationEndpoint"]["browseEndpoint"]
-                long_by_line.pop("navigationEndpoint")
+                if safe(long_by_line, "navigationEndpoint", "browseEndpoint") is not None:
+                    long_by_line["browseEndpoint"] = long_by_line["navigationEndpoint"]["browseEndpoint"]
+                    long_by_line.pop("navigationEndpoint")
 
             for short_by_line in safe(attachment, "videoRenderer", "shortBylineText", "runs", default=[]):
-                short_by_line["browseEndpoint"] = short_by_line["navigationEndpoint"]["browseEndpoint"]
-                short_by_line.pop("navigationEndpoint")
+                if safe(short_by_line, "navigationEndpoint", "browseEndpoint") is not None:
+                    short_by_line["browseEndpoint"] = short_by_line["navigationEndpoint"]["browseEndpoint"]
+                    short_by_line.pop("navigationEndpoint")
 
             for author in safe(attachment, "videoRenderer", "ownerText", "runs", default=[]):
-                author["browseEndpoint"] = author["navigationEndpoint"]["browseEndpoint"]
+                if safe(author, "navigationEndpoint", "browseEndpoint") is not None:
+                    author["browseEndpoint"] = author["navigationEndpoint"]["browseEndpoint"]
 
             for value in [
                 "publishedTimeText",
