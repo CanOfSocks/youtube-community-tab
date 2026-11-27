@@ -4,7 +4,7 @@ import time
 from hashlib import sha1
 
 # Fallbacks, used until a page has been loaded and its ytcfg read
-CLIENT_VERSION = "2.20220311.01.00"
+CLIENT_VERSION = "2.20230928.04.00"
 API_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
 YOUTUBE_ORIGIN = "https://www.youtube.com"
 

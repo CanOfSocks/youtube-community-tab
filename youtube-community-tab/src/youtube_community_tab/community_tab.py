@@ -102,6 +102,8 @@ class CommunityTab(object):
             )
             if self.visitor_data:
                 headers["X-Goog-Visitor-Id"] = self.visitor_data
+            if self.logged_in:
+                headers["X-Youtube-Bootstrap-Logged-In"] = "true"
 
             json_body = {
                 "context": {
