@@ -320,6 +320,7 @@ class Downloader:
         self.archive_path = None
         self._archive_ids = set()
         self._cookie_file = None
+        self._cookie_jar = None  # the jar loaded from _cookie_file, the one written back on close()
         self._login_expected = False
         self._login_warned = False
         self._closed = False
@@ -348,11 +349,19 @@ class Downloader:
             return
         self._closed = True
         self._file_session.close()
-        if self._cookie_file and self.options.save_cookies:
-            try:
-                save_cookie_file(requests_cache.cookies, self._cookie_file, backup=True)
-            except Exception as e:
-                self.log("ytct", f"failed to save cookies to {self._cookie_file}: {e}")
+        if not (self._cookie_file and self.options.save_cookies):
+            return
+        # this Downloader's own jar: the shared session may hold another Downloader's cookies by now
+        jar = self._cookie_jar
+        if self._login_expected and not has_login_cookies(jar):
+            # writing now would replace the file (and on the next run its backup) with logged-out cookies
+            self.log("ytct", f"not saving cookies to {self._cookie_file}: YouTube removed the login cookies "
+                             "during the run, the file is left as it was")
+            return
+        try:
+            save_cookie_file(jar, self._cookie_file, backup=True)
+        except Exception as e:
+            self.log("ytct", f"failed to save cookies to {self._cookie_file}: {e}")
 
     # ---- setup
 
@@ -375,6 +384,7 @@ class Downloader:
             jar = use_cookies(options.cookies, self.log)
             if jar is not None:
                 self._cookie_file = options.cookies
+                self._cookie_jar = jar
                 self._login_expected = has_login_cookies(jar)
         else:
             use_default_cookies()
@@ -453,8 +463,9 @@ class Downloader:
         for link in links:
             try:
                 result.extend(self.download(link))
-            except InvalidLinkError:
+            except InvalidLinkError as e:
                 self.log("ytct", f"could not parse link/id {link}")
+                result.failed.append(Failure(link, e))
             except YtctError as e:
                 if not self.options.ignore_errors:
                     raise
@@ -511,12 +522,24 @@ class Downloader:
         except _LibraryChannelNotFoundError as e:
             raise ChannelNotFoundError(str(e)) from e
         self._check_login(ct.logged_in)
+        page_error = None
         while ct.posts_continuation_token:
             page_count += 1
             self.log("community tab", f"getting posts from community tab (page {page_count})", "\r")
-            ct.load_posts(0)
+            try:
+                ct.load_posts(0)
+            except Exception as e:
+                if not self.options.ignore_errors:
+                    raise
+                # keep the posts of the pages already loaded; the rest are retried on the next run
+                page_error = e
+                break
             self._check_login()
         self.log("community tab", f"getting posts from community tab (page {page_count})")
+        if page_error is not None:
+            self.log("community tab", f"failed to get page {page_count}: {type(page_error).__name__}: {page_error}")
+            self.log("community tab", "continuing with the posts of the earlier pages")
+            result.failed.append(Failure(f"{channel_id} (posts page {page_count})", page_error))
         self.log("community tab", f"found {len(ct.posts)} posts")
         for post_id, error in ct.failed_posts:
             self._post_failed(result, post_id or "unknown post", error)

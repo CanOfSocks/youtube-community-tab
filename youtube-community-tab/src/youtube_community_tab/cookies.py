@@ -38,7 +38,9 @@ class NetscapeCookieJar(cookiejar.MozillaCookieJar):
         self.warn = warn
         self.skipped_lines = []
 
-    def load(self, filename=None, ignore_discard=True, ignore_expires=True):
+    # expired cookies are dropped on load and save so they don't pile up in the file;
+    # session cookies (no expiry) are always kept
+    def load(self, filename=None, ignore_discard=True, ignore_expires=False):
         if filename is None:
             if self.filename is None:
                 raise ValueError(cookiejar.MISSING_FILENAME_TEXT)
@@ -91,7 +93,7 @@ class NetscapeCookieJar(cookiejar.MozillaCookieJar):
             if (cookie.domain, cookie.path, cookie.name) in httponly:
                 cookie._rest[HTTPONLY_ATTR] = ""
 
-    def save(self, filename=None, ignore_discard=True, ignore_expires=True):
+    def save(self, filename=None, ignore_discard=True, ignore_expires=False):
         if filename is None:
             if self.filename is None:
                 raise ValueError(cookiejar.MISSING_FILENAME_TEXT)

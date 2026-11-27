@@ -125,7 +125,7 @@ class Post(object):
 
         m = re.findall(Post.REGEX["YT_INITIAL_DATA"], r.text)
         if not m:
-            raise ValueError(f"[Can't find yt_initial_data for post {post_id} (HTTP {r.status_code})]")
+            raise PostNotAvailableError(f"[Can't find yt_initial_data for post {post_id} (HTTP {r.status_code})]")
         return json.loads(m[0])
 
     @staticmethod

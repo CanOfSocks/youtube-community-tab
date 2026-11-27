@@ -152,7 +152,7 @@ class CommunityTab(object):
         for tab in tabs:
             if "tabRenderer" in tab and re.match(CommunityTab.REGEX["COMMUNITY_TAB_URL"], tab["tabRenderer"]["endpoint"]["commandMetadata"]["webCommandMetadata"]["url"]):
                 return tab
-        raise Exception("[Could not find a Community tab in the channel response]")
+        raise ChannelNotFoundError("[Could not find a posts tab in the channel response]")
 
     @staticmethod
     def get_items_from_community_tab(tab):

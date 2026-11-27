@@ -77,7 +77,10 @@ def get_auth_header(sapisid):
 def update_ytcfg(html):
     """Read every ytcfg.set({...}) block of a page into YTCFG. Values that
     describe the page's session (login state, session ids) are replaced, so a
-    page without them clears stale ones. Returns the values found."""
+    page without them clears stale ones. The login state is always cleared, so
+    after a page without any ytcfg it reads as unknown rather than as the
+    previous page's value. Returns the values found."""
+    YTCFG.pop("LOGGED_IN", None)
     found = {}
     for match in YTCFG_REGEX.finditer(html or ""):
         try:

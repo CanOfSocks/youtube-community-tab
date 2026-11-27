@@ -217,6 +217,11 @@ def test_ytcfg_and_client_version(monkeypatch):
     assert utils.is_logged_in() is True
     utils.update_ytcfg('<script>ytcfg.set({"LOGGED_IN":false});</script>')
     assert utils.is_logged_in() is False and "DATASYNC_ID" not in utils.YTCFG
+    # a page without ytcfg leaves the login state unknown, not the previous page's value
+    utils.update_ytcfg('<script>ytcfg.set({"LOGGED_IN":true,"DATASYNC_ID":"abc||"});</script>')
+    utils.update_ytcfg("<html>consent page</html>")
+    assert utils.is_logged_in() is None and utils.YTCFG["DATASYNC_ID"] == "abc||"
+    assert utils.get_client_version() == "2.20261125.00.00"
 
 
 def _jar(*cookies):
@@ -289,6 +294,20 @@ def test_cookie_save_roundtrip_with_backup(tmp_path):
     assert not os.path.exists(f"{path}.tmp")
     again = {c.name for c in load_cookie_file(str(path))}
     assert again == {"SAPISID", "LOGIN_INFO", "YSC", "FLAGMISMATCH", "NEW"}
+
+
+def test_expired_cookies_are_dropped(tmp_path):
+    path = tmp_path / "cookies.txt"
+    path.write_text("# Netscape HTTP Cookie File\n"
+                    ".youtube.com\tTRUE\t/\tTRUE\t1000000000\tOLD\texpired\n"
+                    ".youtube.com\tTRUE\t/\tTRUE\t1830330855\tSAPISID\tfresh\n"
+                    ".youtube.com\tTRUE\t/\tTRUE\t0\tYSC\tsession\n", encoding="utf-8")
+    jar = load_cookie_file(str(path))
+    assert {c.name for c in jar} == {"SAPISID", "YSC"}
+    jar.set_cookie(next(iter(_jar(("STALE", "x", ".youtube.com")))))
+    next(c for c in jar if c.name == "STALE").expires = 1000000000
+    save_cookie_file(jar, str(path), backup=False)
+    assert {c.name for c in load_cookie_file(str(path))} == {"SAPISID", "YSC"}
 
 
 def test_save_converts_plain_jar(tmp_path):

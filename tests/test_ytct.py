@@ -272,7 +272,7 @@ def test_unavailable_single_post(tmp_path, monkeypatch):
         with pytest.raises(ytct.PostUnavailableError):
             downloader.download_post("UgwX")
     with make_downloader(tmp_path, ignore_errors=True) as downloader:
-        assert [f.item for f in downloader.download_all(["UgwX", "nonsense"]).failed] == ["UgwX"]
+        assert [f.item for f in downloader.download_all(["UgwX", "nonsense"]).failed] == ["UgwX", "nonsense"]
 
 
 def test_output_directory_failure(tmp_path):
@@ -290,7 +290,48 @@ def test_main_exit_codes(tmp_path, feed, capsys):
     open(os.path.join(out, "UgkxBAD.jpg"), "wb").close()
     assert ytct.main(["-d", out, "https://www.youtube.com/channel/UC0000000000000000000001/posts"]) == 0
     assert capsys.readouterr().out.rstrip().endswith("[ytct] finished")
-    assert ytct.main(["-d", out, "-i", "https://example.com/nope"]) == 0  # unparseable links are only logged, as before
+    # an unparseable link is a failure, with or without -i
+    assert ytct.main(["-d", out, "https://example.com/nope"]) == 1
+    assert ytct.main(["-d", out, "-i", "https://example.com/nope"]) == 1
+
+
+class PagedCommunityTab(FakeCommunityTab):
+    """Serves the feed as page 1, then fails on page 2."""
+
+    def load_posts(self, expire_after=0):
+        if self.posts_continuation_token is None:
+            super().load_posts(expire_after)
+            self.posts_continuation_token = "page2"
+        else:
+            raise KeyError("onResponseReceivedEndpoints")
+
+
+def test_later_page_failure_keeps_loaded_posts_with_ignore_errors(tmp_path, feed, monkeypatch):
+    monkeypatch.setattr(ytct, "CommunityTab", PagedCommunityTab)
+    feed(lambda: [fakes.backstage_post(post_id="UgkxP1"), fakes.backstage_post(post_id="UgkxP2")])
+    archive = tmp_path / "archive.txt"
+    with make_downloader(tmp_path, post_archive=str(archive), ignore_errors=True) as downloader:
+        result = downloader.download_channel("UC0000000000000000000001")
+    assert result.downloaded == ["UgkxP1", "UgkxP2"]
+    assert [f.item for f in result.failed] == ["UC0000000000000000000001 (posts page 2)"]
+    assert archive.read_text().split() == ["UgkxP1", "UgkxP2"]
+    # without -i the page failure still stops the run
+    with make_downloader(tmp_path) as downloader:
+        with pytest.raises(KeyError):
+            downloader.download_channel("UC0000000000000000000001")
+
+
+def test_channel_without_posts_tab_is_channel_not_found():
+    from youtube_community_tab.community_tab import CommunityTab as LibraryCommunityTab
+    with pytest.raises(ytct._LibraryChannelNotFoundError, match="posts tab"):
+        LibraryCommunityTab.get_community_tab([{"tabRenderer": {"endpoint": {"commandMetadata": {"webCommandMetadata": {"url": "/@x/videos"}}}}}])
+
+
+def test_post_page_without_initial_data_is_unavailable(monkeypatch):
+    page = types.SimpleNamespace(status_code=429, text="<html>rate limited</html>")
+    monkeypatch.setattr(ytct.requests_cache, "get", lambda url, **kw: page)
+    with pytest.raises(ytct.PostNotAvailableError, match="HTTP 429"):
+        Post.from_post_id("UgwX")
 
 
 # ---------------------------------------------------------------- images
@@ -371,6 +412,35 @@ def test_browser_cookie_failure_falls_back_to_cookie_file(tmp_path, monkeypatch)
         pass
     assert any("no extract_cookies_from_browser" in m for m in messages)
     assert any(m == f"loaded cookies from {cookie_file}" for m in messages)
+
+
+LOGIN_COOKIE_FILE = ("# Netscape HTTP Cookie File\n"
+                     ".youtube.com\tTRUE\t/\tTRUE\t1830330855\tSAPISID\tmember-sapisid\n"
+                     ".youtube.com\tTRUE\t/\tTRUE\t1830330855\tLOGIN_INFO\tmember-login\n")
+
+
+def test_close_saves_own_cookies_after_another_downloader(tmp_path):
+    cookie_file = tmp_path / "member.txt"
+    cookie_file.write_text(LOGIN_COOKIE_FILE, encoding="utf-8")
+    first = ytct.Downloader(directory=str(tmp_path), cookies=str(cookie_file), log=None)
+    second = ytct.Downloader(directory=str(tmp_path), log=None)  # replaces the shared session's cookies
+    first.close()
+    second.close()
+    saved = cookie_file.read_text(encoding="utf-8")
+    assert "member-sapisid" in saved and "member-login" in saved and "SOCS" not in saved
+
+
+def test_close_does_not_save_when_login_cookies_were_removed(tmp_path):
+    cookie_file = tmp_path / "member.txt"
+    cookie_file.write_text(LOGIN_COOKIE_FILE, encoding="utf-8")
+    messages = []
+    downloader = ytct.Downloader(directory=str(tmp_path), cookies=str(cookie_file),
+                                 log=lambda c, m, end="\n": messages.append(m))
+    ytct.requests_cache.cookies.clear(".youtube.com", "/", "LOGIN_INFO")  # as a Set-Cookie that expires it would
+    downloader.close()
+    assert cookie_file.read_text(encoding="utf-8") == LOGIN_COOKIE_FILE
+    assert not (tmp_path / "member.txt.bak").exists()
+    assert any("YouTube removed the login cookies" in m for m in messages)
 
 
 # ---------------------------------------------------------------- legacy functions
